@@ -183,3 +183,4 @@
 }
 .btn-download:hover{transform:translate(-2px,-2px);box-shadow:5px 5px 0 var(--accent-warm);background:#3a3a3a}
 .btn-download svg{width:18px;height:18px;stroke:currentColor;stroke-width:2;fill:none;stroke-linecap:round;stroke-linejoin:round}
+

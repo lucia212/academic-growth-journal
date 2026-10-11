@@ -1,291 +1,326 @@
 #!/usr/bin/env python3
-"""
-学术成长记录系统 - Flask 后端服务
-"""
-
-from flask import Flask, render_template, jsonify, request, send_from_directory
-from flask_sqlalchemy import SQLAlchemy
-from datetime import datetime
-import uuid
+"""Single-user local academic journal. Run: python app.py."""
+import math
 import os
+import re
+from datetime import date, datetime
+from urllib.parse import urlparse
+from flask import Flask, jsonify, request, send_from_directory
+from sqlalchemy import inspect, text
+from werkzeug.exceptions import HTTPException
+from models import db, Course, Record, Milestone, Settings, serialize
+from services.gpa import calc_total_gpa, calc_total_credits, RULES
+from services.evaluation import get_eval_tags, generate_summary
+from services.import_export import parse_csv
 
-app = Flask(__name__)
-app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///academic_growth.db'
-app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
-app.config['STATIC_FOLDER'] = 'static'
+TYPES = ('competition', 'internship', 'research', 'project')
+STATUSES = ('planned', 'ongoing', 'completed')
 
-db = SQLAlchemy(app)
+def string(data, key, limit=100, required=False):
+    value = data.get(key, '')
+    if value is None and not required:
+        value = ''
+    if not isinstance(value, str):
+        raise ValueError(f'{key} 必须为文本')
+    value = value.strip()
+    if (required and not value) or len(value) > limit:
+        raise ValueError(f'{key} 必填且不能超过 {limit} 字符' if required else f'{key} 不能超过 {limit} 字符')
+    return value
 
-# ============================================
-# 数据库模型
-# ============================================
+def number(value, label, low, high):
+    if isinstance(value, bool):
+        raise ValueError(f'{label} 必须为有效数字')
+    try:
+        value = float(value)
+    except (ValueError, TypeError):
+        raise ValueError(f'{label} 必须为有效数字')
+    if not math.isfinite(value) or not low <= value <= high:
+        raise ValueError(f'{label} 必须在 {low} 至 {high} 之间')
+    return value
 
-class Course(db.Model):
-    id = db.Column(db.String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    name = db.Column(db.String(100), nullable=False)
-    credits = db.Column(db.Float, nullable=False)
-    score = db.Column(db.Float, nullable=False)
-    created_at = db.Column(db.DateTime, default=datetime.now)
+def url(data):
+    value = string(data, 'evidence_url', 2000)
+    if value and (urlparse(value).scheme not in ('https', 'http') or not urlparse(value).netloc):
+        raise ValueError('成果链接必须为完整的 http 或 https 地址')
+    return value
 
-class Record(db.Model):
-    id = db.Column(db.String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    type = db.Column(db.String(20), nullable=False)  # competition, internship, research
-    name = db.Column(db.String(100), nullable=False)
-    time = db.Column(db.String(20))
-    role = db.Column(db.String(50))
-    description = db.Column(db.Text)
-    created_at = db.Column(db.DateTime, default=datetime.now)
+def day(data, key, required=False):
+    value = string(data, key, 10, required)
+    if value:
+        try:
+            if date.fromisoformat(value).isoformat() != value:
+                raise ValueError()
+        except ValueError:
+            raise ValueError(f'{key} 格式应为 YYYY-MM-DD')
+    return value
 
-# ============================================
-# 工具函数
-# ============================================
+def validate_course(data):
+    status = data.get('status', 'completed')
+    if status not in STATUSES:
+        raise ValueError('课程状态无效')
+    score = data.get('score')
+    score = None if score is None or score == '' else number(score, '成绩', 0, 100)
+    if status == 'completed' and score is None:
+        raise ValueError('已完成课程必须填写成绩')
+    return dict(name=string(data,'name',100,True), credits=number(data.get('credits'),'学分',0,30), score=score,
+                semester=string(data,'semester',30), status=status)
 
-def calc_gpa(score):
-    """计算单门课程绩点 (百分制 → 4.0制)"""
-    if score is None or score < 0:
-        return 0
-    return max(0, min(4, score / 10 - 5))
+def validate_record(data):
+    kind = data.get('type')
+    status = data.get('status', 'ongoing')
+    if kind not in TYPES or status not in STATUSES:
+        raise ValueError('经历类型或状态无效')
+    start, end = day(data,'start_date'), day(data,'end_date')
+    if start and end and end < start:
+        raise ValueError('结束日期不能早于开始日期')
+    return dict(type=kind, name=string(data,'name',100,True), time=string(data,'time',50), role=string(data,'role',50),
+                description=string(data,'description',2000), semester=string(data,'semester',30), status=status,
+                start_date=start, end_date=end, outcome=string(data,'outcome',2000), evidence_url=url(data))
 
-def calc_total_gpa(courses):
-    """计算加权平均 GPA"""
-    if not courses:
-        return None
-    total_weight = 0
-    total_credits = 0
-    for course in courses:
-        cr = float(course.credits)
-        if cr <= 0:
-            continue
-        total_weight += calc_gpa(float(course.score)) * cr
-        total_credits += cr
-    return None if total_credits == 0 else total_weight / total_credits
+def validate_milestone(data):
+    kind = data.get('target_type')
+    if kind not in ('course','record'):
+        raise ValueError('关联类型无效')
+    return dict(target_type=kind, target_id=string(data,'target_id',36,True), date=day(data,'date',True),
+                content=string(data,'content',2000,True), evidence_url=url(data), next_step=string(data,'next_step',2000))
 
-def calc_total_credits(courses):
-    """计算总学分"""
-    return sum(float(c.credits) for c in courses) if courses else 0
+def validate_settings(data):
+    rule = data.get('gpa_rule','linear4')
+    if rule not in RULES:
+        raise ValueError('绩点规则无效')
+    return dict(total_credits=number(data.get('total_credits',160),'毕业学分',1,1000), gpa_rule=rule,
+                name=string(data,'name',100), major=string(data,'major',100))
 
-def get_eval_tags(courses, records):
-    """获取智能画像标签"""
-    tags = []
-    gpa = calc_total_gpa(courses)
-    practice_total = len([r for r in records if r.type in ['competition', 'internship', 'research']])
-    
-    if gpa is not None and gpa > 3.8:
-        tags.append({'name': '学神', 'type': 'rose'})
-    elif gpa is not None and gpa > 3.0:
-        tags.append({'name': '学霸', 'type': 'sage'})
-    
-    if practice_total > 3:
-        tags.append({'name': '实践达人', 'type': 'sage'})
-    
-    research_count = len([r for r in records if r.type == 'research'])
-    if research_count >= 2:
-        tags.append({'name': '科研新星', 'type': 'rose'})
-    
-    if gpa is not None and gpa > 3.0 and practice_total > 3:
-        tags.append({'name': '全面发展', 'type': 'warm'})
-    
-    return tags
+def payload():
+    data = request.get_json()
+    if not isinstance(data, dict):
+        raise ValueError('请求必须为 JSON 对象')
+    return data
 
-def generate_summary(courses, records):
-    """生成评价文字"""
-    gpa = calc_total_gpa(courses)
-    gpa_str = f"{gpa:.2f}" if gpa is not None else '--'
-    course_count = len(courses)
-    record_count = len([r for r in records if r.type in ['competition', 'internship', 'research']])
-    
-    if course_count == 0 and record_count == 0:
-        return ''
-    
-    s = f"你目前共记录了 {course_count} 门课程"
-    if gpa is not None:
-        s += f", GPA {gpa_str}"
-    if record_count > 0:
-        s += f", 以及 {record_count} 项实践经历"
-    s += '。'
-    
-    if gpa is not None and gpa > 3.8:
-        s += ' 学业表现卓越，堪称学神级别！'
-    elif gpa is not None and gpa > 3.0:
-        s += ' 学业成绩优异，继续保持！'
-    elif gpa is not None and gpa > 0:
-        s += ' 继续努力，未来可期！'
-    
-    if record_count > 5:
-        s += ' 实践经历丰富，综合能力突出。'
-    elif record_count > 0:
-        s += ' 实践经历正在积累中，加油！'
-    
-    return s
+def initialize():
+    # Upgrade the original SQLite tables without deleting existing rows.
+    inspector = inspect(db.engine)
+    with db.engine.begin() as conn:
+        additions = {'course': {'semester': "VARCHAR(30) DEFAULT ''", 'status': "VARCHAR(20) DEFAULT 'completed'"},
+                     'record': {'semester': "VARCHAR(30) DEFAULT ''", 'status': "VARCHAR(20) DEFAULT 'ongoing'",
+                                'start_date': "VARCHAR(10) DEFAULT ''", 'end_date': "VARCHAR(10) DEFAULT ''",
+                                'outcome': "TEXT DEFAULT ''", 'evidence_url': "TEXT DEFAULT ''"}}
+        for table, fields in additions.items():
+            if table not in inspector.get_table_names():
+                continue
+            columns = {c['name'] for c in inspector.get_columns(table)}
+            for field, definition in fields.items():
+                if field not in columns:
+                    conn.execute(text(f'ALTER TABLE {table} ADD COLUMN {field} {definition}'))
+        if 'course' in inspector.get_table_names() and next(c for c in inspector.get_columns('course') if c['name']=='score')['nullable'] is False:
+            conn.execute(text('CREATE TABLE course_upgrade (id VARCHAR(36) PRIMARY KEY, name VARCHAR(100) NOT NULL, credits FLOAT NOT NULL, score FLOAT, semester VARCHAR(30), status VARCHAR(20), created_at DATETIME)'))
+            conn.execute(text('INSERT INTO course_upgrade SELECT id,name,credits,score,semester,status,created_at FROM course'))
+            conn.execute(text('DROP TABLE course'))
+            conn.execute(text('ALTER TABLE course_upgrade RENAME TO course'))
+    db.create_all()
+    if db.session.get(Settings,1) is None:
+        db.session.add(Settings(id=1))
+        db.session.commit()
 
-# ============================================
-# API 路由
-# ============================================
-
-@app.route('/api/courses', methods=['GET'])
-def get_courses():
-    """获取所有课程"""
-    courses = Course.query.all()
-    return jsonify([{
-        'id': c.id,
-        'name': c.name,
-        'credits': c.credits,
-        'score': c.score
-    } for c in courses])
-
-@app.route('/api/courses', methods=['POST'])
-def add_course():
-    """添加课程"""
-    data = request.json
-    course = Course(
-        name=data['name'],
-        credits=data['credits'],
-        score=data['score']
-    )
-    db.session.add(course)
-    db.session.commit()
-    return jsonify({'id': course.id, 'success': True})
-
-@app.route('/api/courses/<course_id>', methods=['PUT'])
-def update_course(course_id):
-    """更新课程"""
-    course = Course.query.get(course_id)
-    if not course:
-        return jsonify({'error': '课程不存在'}), 404
-    
-    data = request.json
-    course.name = data.get('name', course.name)
-    course.credits = data.get('credits', course.credits)
-    course.score = data.get('score', course.score)
-    db.session.commit()
-    return jsonify({'success': True})
-
-@app.route('/api/courses/<course_id>', methods=['DELETE'])
-def delete_course(course_id):
-    """删除课程"""
-    course = Course.query.get(course_id)
-    if not course:
-        return jsonify({'error': '课程不存在'}), 404
-    
-    db.session.delete(course)
-    db.session.commit()
-    return jsonify({'success': True})
-
-@app.route('/api/records', methods=['GET'])
-def get_records():
-    """获取所有记录"""
-    records = Record.query.all()
-    result = {'competition': [], 'internship': [], 'research': []}
-    for r in records:
-        result[r.type].append({
-            'id': r.id,
-            'name': r.name,
-            'time': r.time,
-            'role': r.role,
-            'description': r.description
-        })
-    return jsonify(result)
-
-@app.route('/api/records', methods=['POST'])
-def add_record():
-    """添加记录"""
-    data = request.json
-    record = Record(
-        type=data['type'],
-        name=data['name'],
-        time=data.get('time'),
-        role=data.get('role'),
-        description=data.get('description')
-    )
-    db.session.add(record)
-    db.session.commit()
-    return jsonify({'id': record.id, 'success': True})
-
-@app.route('/api/records/<record_id>', methods=['DELETE'])
-def delete_record(record_id):
-    """删除记录"""
-    record = Record.query.get(record_id)
-    if not record:
-        return jsonify({'error': '记录不存在'}), 404
-    
-    db.session.delete(record)
-    db.session.commit()
-    return jsonify({'success': True})
-
-@app.route('/api/stats', methods=['GET'])
-def get_stats():
-    """获取统计数据"""
-    courses = Course.query.all()
-    records = Record.query.all()
-    
-    gpa = calc_total_gpa(courses)
-    total_credits = calc_total_credits(courses)
-    
-    comp_count = len([r for r in records if r.type == 'competition'])
-    intern_count = len([r for r in records if r.type == 'internship'])
-    research_count = len([r for r in records if r.type == 'research'])
-    
-    return jsonify({
-        'gpa': f"{gpa:.2f}" if gpa is not None else '--',
-        'credits': f"{total_credits:.1f}",
-        'courseCount': len(courses),
-        'compCount': comp_count,
-        'internCount': intern_count,
-        'researchCount': research_count,
-        'totalRecords': comp_count + intern_count + research_count
-    })
-
-@app.route('/api/eval', methods=['GET'])
-def get_eval():
-    """获取智能评价"""
-    courses = Course.query.all()
-    records = Record.query.all()
-    
-    tags = get_eval_tags(courses, records)
-    summary = generate_summary(courses, records)
-    
-    return jsonify({'tags': tags, 'summary': summary})
-
-# ============================================
-# 静态文件服务
-# ============================================
-
-@app.route('/')
-def index():
-    return send_from_directory(app.config['STATIC_FOLDER'], 'index.html')
-
-@app.route('/<path:path>')
-def static_files(path):
-    return send_from_directory(app.config['STATIC_FOLDER'], path)
-
-# ============================================
-# 初始化数据库
-# ============================================
-
-def init_db():
+def create_app(config=None):
+    app = Flask(__name__)
+    app.config.update(SQLALCHEMY_DATABASE_URI=os.getenv('JOURNAL_DATABASE_URL','sqlite:///academic_growth.db'),
+                      SQLALCHEMY_TRACK_MODIFICATIONS=False, MAX_CONTENT_LENGTH=5*1024*1024)
+    if config:
+        app.config.update(config)
+    db.init_app(app)
     with app.app_context():
-        db.create_all()
-        # 添加一些示例数据
-        if not Course.query.first():
-            sample_courses = [
-                {'name': '高等数学', 'credits': 4, 'score': 92},
-                {'name': '数据结构', 'credits': 3, 'score': 88},
-                {'name': '计算机网络', 'credits': 3, 'score': 90},
-                {'name': '操作系统', 'credits': 3, 'score': 85},
-            ]
-            for c in sample_courses:
-                db.session.add(Course(name=c['name'], credits=c['credits'], score=c['score']))
-            
-            sample_records = [
-                {'type': 'competition', 'name': '全国数学建模竞赛', 'time': '2024-08', 'role': '队长'},
-                {'type': 'internship', 'name': '腾讯科技有限公司', 'time': '2024-07', 'role': '前端开发实习生'},
-                {'type': 'research', 'name': '机器学习算法研究', 'time': '2024-05', 'role': '研究员'},
-            ]
-            for r in sample_records:
-                db.session.add(Record(**r))
-            
-            db.session.commit()
+        initialize()
 
-if __name__ == '__main__':
-    init_db()
-    app.run(debug=True, host='0.0.0.0', port=8080)
+    @app.errorhandler(ValueError)
+    def bad_input(error):
+        db.session.rollback()
+        return jsonify(error=str(error)),400
+
+    @app.errorhandler(HTTPException)
+    def http_error(error):
+        return jsonify(error=error.description),error.code
+
+    def find(model, identifier):
+        item = db.session.get(model,identifier)
+        if item is None:
+            from flask import abort
+            abort(404,description='记录不存在')
+        return item
+
+    def change(item, values):
+        for key, value in values.items():
+            setattr(item,key,value)
+        db.session.commit()
+        return jsonify(serialize(item))
+
+    @app.route('/api/courses',methods=['GET','POST'])
+    def courses():
+        if request.method == 'GET':
+            return jsonify([serialize(c) for c in Course.query.order_by(Course.created_at).all()])
+        item=Course(**validate_course(payload()))
+        db.session.add(item)
+        return change(item,{}),201
+
+    @app.route('/api/courses/<identifier>',methods=['PUT','DELETE'])
+    def course(identifier):
+        item=find(Course,identifier)
+        if request.method=='PUT':
+            return change(item,validate_course({**serialize(item),**payload()}))
+        Milestone.query.filter_by(target_type='course',target_id=identifier).delete()
+        db.session.delete(item)
+        db.session.commit()
+        return jsonify(success=True)
+
+    @app.route('/api/records',methods=['GET','POST'])
+    def records():
+        if request.method=='GET':
+            result={kind:[] for kind in TYPES}
+            for item in Record.query.order_by(Record.created_at).all():
+                result.setdefault(item.type,[]).append(serialize(item))
+            return jsonify(result)
+        item=Record(**validate_record(payload()))
+        db.session.add(item)
+        return change(item,{}),201
+
+    @app.route('/api/records/<identifier>',methods=['PUT','DELETE'])
+    def record(identifier):
+        item=find(Record,identifier)
+        if request.method=='PUT':
+            return change(item,validate_record({**serialize(item),**payload()}))
+        Milestone.query.filter_by(target_type='record',target_id=identifier).delete()
+        db.session.delete(item)
+        db.session.commit()
+        return jsonify(success=True)
+
+    @app.route('/api/milestones',methods=['GET','POST'])
+    def milestones():
+        if request.method=='GET':
+            return jsonify([serialize(m) for m in Milestone.query.order_by(Milestone.date.desc(),Milestone.id).all()])
+        values=validate_milestone(payload())
+        find(Course if values['target_type']=='course' else Record,values['target_id'])
+        item=Milestone(**values)
+        db.session.add(item)
+        return change(item,{}),201
+
+    @app.route('/api/milestones/<identifier>',methods=['PUT','DELETE'])
+    def milestone(identifier):
+        item=find(Milestone,identifier)
+        if request.method=='PUT':
+            values=validate_milestone({**serialize(item),**payload()})
+            find(Course if values['target_type']=='course' else Record,values['target_id'])
+            return change(item,values)
+        db.session.delete(item)
+        db.session.commit()
+        return jsonify(success=True)
+
+    @app.route('/api/settings',methods=['GET','PUT'])
+    def settings():
+        item=db.session.get(Settings,1)
+        if request.method=='PUT':
+            return change(item,validate_settings({**serialize(item),**payload()}))
+        return jsonify({**serialize(item),'rules':RULES})
+
+    @app.get('/api/stats')
+    def stats():
+        rows=Course.query.all()
+        rule=db.session.get(Settings,1).gpa_rule
+        return jsonify(gpa=calc_total_gpa(rows,rule),credits=calc_total_credits(rows),courseCount=len(rows),
+                       **{kind+'Count':Record.query.filter_by(type=kind).count() for kind in TYPES})
+
+    @app.get('/api/eval')
+    def evaluation():
+        rows,entries=Course.query.all(),Record.query.all()
+        return jsonify(tags=get_eval_tags(rows,entries,db.session.get(Settings,1).gpa_rule),summary=generate_summary(rows,entries,db.session.get(Settings,1).gpa_rule))
+
+    @app.post('/api/courses/import')
+    def import_courses():
+        file=request.files.get('file')
+        if not file:
+            raise ValueError('请选择 CSV 文件')
+        policy=request.form.get('duplicates','skip')
+        if policy not in ('skip','error'):
+            raise ValueError('重复处理方式无效')
+        existing={(c.name,c.semester) for c in Course.query.all()}
+        valid,errors,skipped=[],[],0
+        for line,data in parse_csv(file.read()):
+            try:
+                values=validate_course(data)
+                key=(values['name'],values['semester'])
+                if key in existing:
+                    if policy=='error':
+                        raise ValueError('同名同学期课程已存在或文件内重复')
+                    skipped+=1
+                    continue
+                existing.add(key)
+                valid.append(values)
+            except ValueError as error:
+                errors.append({'line':line,'error':str(error)})
+        preview=request.form.get('preview','true')=='true'
+        if not preview and errors:
+            return jsonify(error='请修正错误行后重试，未保存任何课程',errors=errors),400
+        if not preview:
+            db.session.add_all([Course(**values) for values in valid])
+            db.session.commit()
+        return jsonify(preview=preview,rows=valid,errors=errors,skipped=skipped,imported=0 if preview else len(valid))
+
+    @app.get('/api/backup')
+    def backup():
+        return jsonify(version=1,exported_at=datetime.now().isoformat(),settings=serialize(db.session.get(Settings,1)),
+                       courses=[serialize(c) for c in Course.query.all()],records=[serialize(r) for r in Record.query.all()],
+                       milestones=[serialize(m) for m in Milestone.query.all()])
+
+    @app.post('/api/backup/restore')
+    def restore():
+        data=payload()
+        if data.get('version') != 1:
+            raise ValueError('不支持的备份版本')
+        if data.get('mode') != 'replace':
+            raise ValueError('恢复需要明确指定 replace 模式')
+        validated={}
+        for key,validator in [('courses',validate_course),('records',validate_record),('milestones',validate_milestone)]:
+            rows=data.get(key)
+            if not isinstance(rows,list) or len(rows)>10000:
+                raise ValueError('备份数据格式或数量无效')
+            seen=set()
+            validated[key]=[]
+            for row in rows:
+                if not isinstance(row,dict):
+                    raise ValueError('备份条目必须为对象')
+                identifier=string(row,'id',36,True)
+                if not re.fullmatch(r'[A-Za-z0-9_-]{1,36}', identifier):
+                    raise ValueError('备份 ID 格式无效')
+                if identifier in seen:
+                    raise ValueError('备份 ID 重复')
+                seen.add(identifier)
+                validated[key].append({'id':identifier,**validator(row)})
+        settings_data=data.get('settings')
+        if not isinstance(settings_data,dict):
+            raise ValueError('备份缺少设置')
+        setting_values=validate_settings(settings_data)
+        ids={('course',r['id']) for r in validated['courses']} | {('record',r['id']) for r in validated['records']}
+        if any((m['target_type'],m['target_id']) not in ids for m in validated['milestones']):
+            raise ValueError('阶段成果关联的课程或经历不存在')
+        Milestone.query.delete()
+        Course.query.delete()
+        Record.query.delete()
+        for key,model in [('courses',Course),('records',Record),('milestones',Milestone)]:
+            db.session.add_all([model(**row) for row in validated[key]])
+        return change(db.session.get(Settings,1),setting_values)
+
+    @app.post('/api/demo')
+    def demo():
+        if Course.query.first() or Record.query.first() or Milestone.query.first():
+            raise ValueError('仅可在空白记录库加载示例')
+        db.session.add(Course(name='高等数学',credits=4,score=92,status='completed',semester='2026春'))
+        db.session.add(Record(type='project',name='校园学习工具',status='ongoing',semester='2026秋'))
+        db.session.commit()
+        return jsonify(success=True)
+
+    @app.get('/')
+    def index():
+        return send_from_directory(app.static_folder,'index.html')
+    return app
+
+if __name__=='__main__':
+    create_app().run(host='127.0.0.1',port=8080,debug=os.getenv('JOURNAL_DEBUG')=='1')
